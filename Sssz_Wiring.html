@@ -1,0 +1,111 @@
+#include <Arduino.h>
+
+static const uint8_t MQ135_ADC_PIN = 34; // GPIO 34 (16a), 1:1 divider (<=2.5V)
+static const uint8_t BUZZER_PIN = 18;    // GPIO 18 (20j), passive piezo buzzer
+static const uint8_t TN1_PIN = 14;       // L298N TN1 -> GPIO 14 (23a)
+static const uint8_t TN2_PIN = 25;       // L298N TN2 -> GPIO 25 (20a), ALWAYS LOW
+
+static const uint16_t GAS_ALERT_THRESHOLD = 300;
+static const uint16_t GAS_CLEAR_THRESHOLD = 299;
+static const uint32_t MIN_PURGE_MS = 1500;
+static const uint32_t PRINT_INTERVAL_MS = 500;
+static const uint32_t BUZZER_STEP_MS = 250;
+static const uint8_t ADC_SAMPLES = 16;
+
+enum State { IDLE_AIR, ACTIVE_PURGE };
+static State state = IDLE_AIR;
+
+static uint32_t lastPrintMs = 0;
+static uint32_t lastBuzzerMs = 0;
+static uint32_t purgeStartMs = 0;
+static bool toneHigh = false;
+static bool toneStarted = false;
+
+uint16_t readGas() {
+  uint32_t sum = 0;
+  for (uint8_t i = 0; i < ADC_SAMPLES; i++) {
+    sum += static_cast<uint32_t>(analogRead(MQ135_ADC_PIN));
+    delayMicroseconds(200);
+  }
+  return static_cast<uint16_t>(sum / ADC_SAMPLES);
+}
+
+void buzzerOff() {
+  if (toneStarted) {
+    noTone(BUZZER_PIN);
+    toneStarted = false;
+  }
+  toneHigh = false;
+  pinMode(BUZZER_PIN, OUTPUT);
+  digitalWrite(BUZZER_PIN, LOW);
+}
+
+void setOutputs(bool active, uint32_t now) {
+  digitalWrite(TN2_PIN, LOW); // Hard-locked LOW for 5V 4010 fan polarity safety
+  if (!active) {
+    digitalWrite(TN1_PIN, LOW);
+    buzzerOff();
+    return;
+  }
+
+  digitalWrite(TN1_PIN, HIGH);
+  if (now - lastBuzzerMs >= BUZZER_STEP_MS) {
+    lastBuzzerMs = now;
+    toneHigh = !toneHigh;
+    if (toneHigh) {
+      tone(BUZZER_PIN, 2400, 140);
+      toneStarted = true;
+    } else {
+      buzzerOff();
+    }
+  }
+}
+
+void setup() {
+  pinMode(TN2_PIN, OUTPUT);
+  digitalWrite(TN2_PIN, LOW);
+  pinMode(TN1_PIN, OUTPUT);
+  digitalWrite(TN1_PIN, LOW);
+  pinMode(BUZZER_PIN, OUTPUT);
+  digitalWrite(BUZZER_PIN, LOW);
+
+  Serial.begin(115200);
+  delay(600);
+  Serial.println();
+  Serial.println(F("=== ISOLATION LOOP BOOTED ==="));
+
+  analogReadResolution(12);
+  analogSetPinAttenuation(MQ135_ADC_PIN, ADC_11db);
+}
+
+void loop() {
+  uint32_t now = millis();
+  uint16_t gasRaw = readGas();
+
+  if (state == IDLE_AIR) {
+    if (gasRaw >= GAS_ALERT_THRESHOLD) {
+      state = ACTIVE_PURGE;
+      purgeStartMs = now;
+      lastBuzzerMs = now;
+      toneHigh = true;
+      tone(BUZZER_PIN, 2400, 140);
+      toneStarted = true;
+    }
+  } else {
+    if ((now - purgeStartMs >= MIN_PURGE_MS) && (gasRaw <= GAS_CLEAR_THRESHOLD)) {
+      state = IDLE_AIR;
+    }
+  }
+
+  setOutputs(state == ACTIVE_PURGE, now);
+
+  if (now - lastPrintMs >= PRINT_INTERVAL_MS) {
+    lastPrintMs = now;
+    Serial.printf("[LOOP] t=%lu ms | gas_raw=%u | state=%s | TN1=%s | buz=%s\n",
+                  static_cast<unsigned long>(now),
+                  gasRaw,
+                  (state == ACTIVE_PURGE) ? "ACTIVE_PURGE" : "IDLE_AIR",
+                  (state == ACTIVE_PURGE) ? "HIGH" : "LOW",
+                  toneHigh ? "ON" : "OFF");
+  }
+}
