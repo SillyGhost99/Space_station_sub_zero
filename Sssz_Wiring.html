@@ -1,111 +1,426 @@
-#include <Arduino.h>
-
-static const uint8_t MQ135_ADC_PIN = 34; // GPIO 34 (16a), 1:1 divider (<=2.5V)
-static const uint8_t BUZZER_PIN = 18;    // GPIO 18 (20j), passive piezo buzzer
-static const uint8_t TN1_PIN = 14;       // L298N TN1 -> GPIO 14 (23a)
-static const uint8_t TN2_PIN = 25;       // L298N TN2 -> GPIO 25 (20a), ALWAYS LOW
-
-static const uint16_t GAS_ALERT_THRESHOLD = 300;
-static const uint16_t GAS_CLEAR_THRESHOLD = 299;
-static const uint32_t MIN_PURGE_MS = 1500;
-static const uint32_t PRINT_INTERVAL_MS = 500;
-static const uint32_t BUZZER_STEP_MS = 250;
-static const uint8_t ADC_SAMPLES = 16;
-
-enum State { IDLE_AIR, ACTIVE_PURGE };
-static State state = IDLE_AIR;
-
-static uint32_t lastPrintMs = 0;
-static uint32_t lastBuzzerMs = 0;
-static uint32_t purgeStartMs = 0;
-static bool toneHigh = false;
-static bool toneStarted = false;
-
-uint16_t readGas() {
-  uint32_t sum = 0;
-  for (uint8_t i = 0; i < ADC_SAMPLES; i++) {
-    sum += static_cast<uint32_t>(analogRead(MQ135_ADC_PIN));
-    delayMicroseconds(200);
-  }
-  return static_cast<uint16_t>(sum / ADC_SAMPLES);
-}
-
-void buzzerOff() {
-  if (toneStarted) {
-    noTone(BUZZER_PIN);
-    toneStarted = false;
-  }
-  toneHigh = false;
-  pinMode(BUZZER_PIN, OUTPUT);
-  digitalWrite(BUZZER_PIN, LOW);
-}
-
-void setOutputs(bool active, uint32_t now) {
-  digitalWrite(TN2_PIN, LOW); // Hard-locked LOW for 5V 4010 fan polarity safety
-  if (!active) {
-    digitalWrite(TN1_PIN, LOW);
-    buzzerOff();
-    return;
-  }
-
-  digitalWrite(TN1_PIN, HIGH);
-  if (now - lastBuzzerMs >= BUZZER_STEP_MS) {
-    lastBuzzerMs = now;
-    toneHigh = !toneHigh;
-    if (toneHigh) {
-      tone(BUZZER_PIN, 2400, 140);
-      toneStarted = true;
-    } else {
-      buzzerOff();
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Space Station CO2 — Step-by-Step 3D Build Visualizer</title>
+  <style>
+- { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      overflow: hidden;
+      background: #0b101b;
+      font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
+      color: #e2e8f0;
+      user-select: none;
     }
-  }
-}
+    #canvas-container { position: fixed; inset: 0; width: 100vw; height: 100vh; }
+    #label-layer { position: fixed; inset: 0; width: 100vw; height: 100vh; pointer-events: none; overflow: hidden; z-index: 5; }
 
-void setup() {
-  pinMode(TN2_PIN, OUTPUT);
-  digitalWrite(TN2_PIN, LOW);
-  pinMode(TN1_PIN, OUTPUT);
-  digitalWrite(TN1_PIN, LOW);
-  pinMode(BUZZER_PIN, OUTPUT);
-  digitalWrite(BUZZER_PIN, LOW);
-
-  Serial.begin(115200);
-  delay(600);
-  Serial.println();
-  Serial.println(F("=== ISOLATION LOOP BOOTED ==="));
-
-  analogReadResolution(12);
-  analogSetPinAttenuation(MQ135_ADC_PIN, ADC_11db);
-}
-
-void loop() {
-  uint32_t now = millis();
-  uint16_t gasRaw = readGas();
-
-  if (state == IDLE_AIR) {
-    if (gasRaw >= GAS_ALERT_THRESHOLD) {
-      state = ACTIVE_PURGE;
-      purgeStartMs = now;
-      lastBuzzerMs = now;
-      toneHigh = true;
-      tone(BUZZER_PIN, 2400, 140);
-      toneStarted = true;
+    #status-banner {
+      position: fixed; top: 50%; left: 50%; transform: translate(-50%, -50%);
+      z-index: 50; background: rgba(15, 23, 42, 0.95); border: 1px solid #38bdf8;
+      border-radius: 10px; padding: 16px 24px; font-size: 13px; color: #e2e8f0;
+      text-align: center; max-width: 420px; line-height: 1.5;
     }
-  } else {
-    if ((now - purgeStartMs >= MIN_PURGE_MS) && (gasRaw <= GAS_CLEAR_THRESHOLD)) {
-      state = IDLE_AIR;
+
+    .pin-label {
+      position: absolute; top: 0; left: 0;
+      font-family: 'Consolas', 'Courier New', monospace; font-size: 10px; font-weight: 700;
+      letter-spacing: 0.3px; padding: 2px 5px; border-radius: 4px;
+      background: rgba(15, 23, 42, 0.9); border: 1px solid rgba(148, 163, 184, 0.45);
+      color: #f8fafc; white-space: nowrap; pointer-events: none;
+      box-shadow: 0 2px 6px rgba(0, 0, 0, 0.45); will-change: transform;
     }
-  }
+    .pin-label.power  { border-color: #ef4444; color: #fecaca; }
+    .pin-label.power5 { border-color: #f97316; color: #fed7aa; }
+    .pin-label.gnd    { border-color: #64748b; color: #cbd5e1; }
+    .pin-label.signal { border-color: #38bdf8; color: #bae6fd; }
+    .pin-label.analog { border-color: #facc15; color: #fef08a; }
+    .pin-label.i2c    { border-color: #a855f7; color: #e9d5ff; }
+    .pin-label.motor  { border-color: #14b8a6; color: #99f6e4; }
 
-  setOutputs(state == ACTIVE_PURGE, now);
+    .comp-label {
+      position: absolute; top: 0; left: 0;
+      font-family: 'Segoe UI', system-ui, sans-serif; font-size: 11px; font-weight: 700;
+      padding: 3px 8px; border-radius: 6px;
+      background: rgba(30, 41, 59, 0.94); border: 1px solid #38bdf8;
+      color: #f8fafc; white-space: nowrap; pointer-events: none;
+      box-shadow: 0 3px 10px rgba(0, 0, 0, 0.55); will-change: transform;
+    }
 
-  if (now - lastPrintMs >= PRINT_INTERVAL_MS) {
-    lastPrintMs = now;
-    Serial.printf("[LOOP] t=%lu ms | gas_raw=%u | state=%s | TN1=%s | buz=%s\n",
-                  static_cast<unsigned long>(now),
-                  gasRaw,
-                  (state == ACTIVE_PURGE) ? "ACTIVE_PURGE" : "IDLE_AIR",
-                  (state == ACTIVE_PURGE) ? "HIGH" : "LOW",
-                  toneHigh ? "ON" : "OFF");
-  }
-}
+    #top-controls {
+      position: fixed; top: 14px; right: 14px; z-index: 20;
+      display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; max-width: 660px;
+    }
+    .ctrl-btn {
+      background: rgba(15, 23, 42, 0.9); color: #e2e8f0;
+      border: 1px solid rgba(148, 163, 184, 0.35); border-radius: 8px;
+      padding: 6px 10px; font-size: 11.5px; font-weight: 600; cursor: pointer;
+      backdrop-filter: blur(8px); transition: background 0.15s, border-color 0.15s;
+    }
+    .ctrl-btn:hover { background: rgba(30, 41, 59, 0.98); border-color: #38bdf8; }
+    .ctrl-btn.active { background: rgba(14, 165, 233, 0.28); border-color: #38bdf8; color: #7dd3fc; }
+    .ctrl-btn.stage-btn.active { background: rgba(20, 184, 166, 0.28); border-color: #2dd4bf; color: #99f6e4; }
+    .ctrl-btn.fan-on { background: rgba(20, 184, 166, 0.28); border-color: #14b8a6; color: #99f6e4; }
+
+    #stage-panel {
+      position: fixed; top: 14px; left: 14px; z-index: 20;
+      width: 350px; max-height: calc(100vh - 30px);
+      display: flex; flex-direction: column;
+      background: rgba(15, 23, 42, 0.93); border: 1px solid rgba(148, 163, 184, 0.32);
+      border-radius: 10px; backdrop-filter: blur(10px);
+      box-shadow: 0 10px 30px rgba(0, 0, 0, 0.55); overflow: hidden;
+    }
+    #stage-header {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 10px 14px; background: rgba(30, 41, 59, 0.9);
+      border-bottom: 1px solid rgba(148, 163, 184, 0.22);
+    }
+    #stage-header h1 { font-size: 12.5px; font-weight: 700; color: #f8fafc; }
+    #stage-badge { font-size: 11px; font-weight: 700; color: #2dd4bf; }
+
+    #stage-body { padding: 12px 14px; overflow-y: auto; font-size: 11.5px; line-height: 1.45; }
+    .stage-title { font-size: 13px; font-weight: 700; color: #38bdf8; margin-bottom: 6px; }
+    .stage-box {
+      background: rgba(30, 41, 59, 0.65); border: 1px solid rgba(148, 163, 184, 0.22);
+      border-radius: 7px; padding: 8px 10px; margin-bottom: 8px; font-family: 'Consolas', monospace; font-size: 10.5px;
+    }
+    .stage-box div { padding: 1.5px 0; color: #e2e8f0; }
+    .check-box {
+      background: rgba(16, 185, 129, 0.12); border: 1px solid rgba(16, 185, 129, 0.4);
+      border-radius: 7px; padding: 7px 10px; font-size: 11px; color: #a7f3d0; margin-bottom: 8px;
+    }
+    .warn-box {
+      background: rgba(245, 158, 11, 0.14); border: 1px solid rgba(245, 158, 11, 0.45);
+      border-radius: 7px; padding: 7px 10px; font-size: 11px; color: #fde68a;
+    }
+
+    #stepper-bar {
+      display: flex; gap: 8px; padding: 10px 14px;
+      background: rgba(15, 23, 42, 0.96); border-top: 1px solid rgba(148, 163, 184, 0.2);
+    }
+    .step-nav-btn {
+      flex: 1; padding: 8px 10px; border-radius: 8px; border: 1px solid #38bdf8;
+      background: rgba(14, 165, 233, 0.2); color: #e0f2fe; font-weight: 700; font-size: 12px; cursor: pointer;
+    }
+    .step-nav-btn:hover:not(:disabled) { background: rgba(14, 165, 233, 0.35); }
+    .step-nav-btn:disabled { opacity: 0.35; cursor: not-allowed; border-color: #475569; }
+
+    #hint-bar {
+      position: fixed; bottom: 10px; left: 50%; transform: translateX(-50%); z-index: 20;
+      background: rgba(15, 23, 42, 0.85); border: 1px solid rgba(148, 163, 184, 0.25);
+      border-radius: 999px; padding: 5px 14px; font-size: 11px; color: #94a3b8; pointer-events: none;
+    }
+  </style>
+</head>
+<body>
+  <div id="canvas-container"></div>
+  <div id="label-layer"></div>
+  <div id="status-banner">Loading Three.js 3D engine...</div>
+
+  <div id="stage-panel">
+    <div id="stage-header">
+      <h1>CO2 Prototype — Build Steps</h1>
+      <span id="stage-badge">Stage 1 / 8</span>
+    </div>
+    <div id="stage-body">
+      <div class="stage-title" id="st-title"></div>
+      <div class="stage-box" id="st-wires"></div>
+      <div class="check-box" id="st-check"></div>
+      <div class="warn-box" id="st-warn"></div>
+    </div>
+    <div id="stepper-bar">
+      <button class="step-nav-btn" id="btn-prev">← Prev</button>
+      <button class="step-nav-btn" id="btn-next">Next →</button>
+    </div>
+  </div>
+
+  <div id="top-controls">
+    <button class="ctrl-btn stage-btn active" data-stage="1">1:ESP32</button>
+    <button class="ctrl-btn stage-btn" data-stage="2">2:Rails</button>
+    <button class="ctrl-btn stage-btn" data-stage="3">3:RTC</button>
+    <button class="ctrl-btn stage-btn" data-stage="4">4:MQ-135</button>
+    <button class="ctrl-btn stage-btn" data-stage="5">5:DHT-22</button>
+    <button class="ctrl-btn stage-btn" data-stage="6">6:Buzzer</button>
+    <button class="ctrl-btn stage-btn" data-stage="7">7:Fan/2S</button>
+    <button class="ctrl-btn stage-btn" data-stage="8">8:OLED</button>
+    <button class="ctrl-btn fan-on" id="btn-fan-toggle">Fan: SPIN</button>
+    <button class="ctrl-btn active" id="btn-pin-labels">Pins: ON</button>
+    <button class="ctrl-btn active" id="btn-comp-labels">Titles: ON</button>
+    <button class="ctrl-btn" id="btn-reset-cam">Reset 3D</button>
+  </div>
+
+  <div id="hint-bar">Left-drag: Rotate &nbsp;|&nbsp; Right-drag (or Shift+Drag): Pan &nbsp;|&nbsp; Scroll: Zoom</div>
+
+  <script>
+    (function () {
+      const banner = document.getElementById('status-banner');
+      const cdnUrls = [
+        'https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js',
+        'https://unpkg.com/three@0.128.0/build/three.min.js',
+        'https://cdn.jsdelivr.net/npm/three@0.128.0/build/three.min.js'
+      ];
+
+      function loadScript(index) {
+        if (window.THREE) { startVisualizer(); return; }
+        if (index >= cdnUrls.length) {
+          banner.style.borderColor = '#ef4444';
+          banner.innerHTML = '<strong>Could not load Three.js.</strong><br/>Check your internet connection and reload.';
+          return;
+        }
+        const s = document.createElement('script');
+        s.src = cdnUrls[index];
+        s.onload = () => startVisualizer();
+        s.onerror = () => loadScript(index + 1);
+        document.head.appendChild(s);
+      }
+      loadScript(0);
+
+      function startVisualizer() {
+        try {
+          initScene();
+          banner.style.display = 'none';
+        } catch (err) {
+          banner.style.display = 'block';
+          banner.style.borderColor = '#ef4444';
+          banner.innerHTML = '<strong>WebGL Error:</strong><br/>' + err.message;
+        }
+      }
+
+      const STAGES = {
+        1: {
+          title: 'Stage 1: Bare ESP32 (38-Pin DevKitC) & Flash Check',
+          wires: [
+            '• ESP32 alone via laptop USB (no batteries)',
+            '• Rows 12–30 (b & i), Antenna at Row 12, USB at Row 30',
+            '• Test bare off-breadboard if flash error occurs'
+          ],
+          check: 'Verify: COM port appears, PlatformIO uploads cleanly, and Serial Monitor prints without flash errors.',
+          warn: 'Keep GPIO 12 (24a) and flash rows (27–29) clear of stray wires.'
+        },
+        2: {
+          title: 'Stage 2: Power Rails, Common GND & 104 Caps',
+          wires: [
+            '• 3V3 (12a) → L+(12) | 5V (30a) → R+(30)',
+            '• GND (25a) → L-(24) | GND (12j) → R-(12)',
+            '• Common GND: L-(30) ↔ R-(30) | 3V3 Bus: L+(6) → 6f',
+            '• 3× 0.1µF (104) caps across L±(5,14) and R±(26)'
+          ],
+          check: 'Verify: ESP32 power LED stays lit and no pins are plugged into split/wrong rails.',
+          warn: 'Never connect L298N 5V screw terminal to the breadboard while ESP32 is on USB.'
+        },
+        3: {
+          title: 'Stage 3: DS3231 RTC Module (0x68)',
+          wires: [
+            '• SCL → 2i, 2j → 14j (GPIO 22)',
+            '• SDA → 4i, 4j → 17j (GPIO 21)',
+            '• VCC → 6h (3.3V) | GND → R-(3)'
+          ],
+          check: 'Verify: I2C scan detects 0x68 (and 0x57 EEPROM) and RTC returns valid date/time.',
+          warn: 'ZS-042 + non-rechargeable 3V cell: run at 3.3V and remove the 200Ω trickle-charge resistor.'
+        },
+        4: {
+          title: 'Stage 4: MQ-135 Gas Sensor + 10k/10k Divider',
+          wires: [
+            '• VCC → R+(18) (5V) | GND → R-(18)',
+            '• AO → 7e → 10kΩ (7c-8c) → 8a → 16a (GPIO 34)',
+            '• 10kΩ bottom (8b-9b) → 9a → L-(9) | DO left UNWIRED'
+          ],
+          check: 'Verify: MQ-135 power LED lights up, metal cap warms slightly, and gas_raw reads nonzero.',
+          warn: 'Leave DO unwired (5V unsafe for ESP32 GPIO 35) and verify MQ-135 silkscreen labels.'
+        },
+        5: {
+          title: 'Stage 5: DHT-22 Temp & Humidity (GPIO 4)',
+          wires: [
+            '• + → 6i (3.3V) | - → R-(10) (GND)',
+            '• OUT → 8g, 8h → 24j (GPIO 4)',
+            '• 10kΩ pull-up: 6j-8j (omit if 3-pin PCB module)'
+          ],
+          check: 'Verify: Temperature (°C) and humidity (%) print realistic numbers instead of ERR.',
+          warn: 'Poll DHT-22 no faster than every 2 seconds in firmware.'
+        },
+        6: {
+          title: 'Stage 6: Passive Piezo Buzzer (GPIO 18)',
+          wires: [
+            '• Buzzer Pin 1 → 20j (GPIO 18)',
+            '• Buzzer Pin 2 → R-(20) (GND)'
+          ],
+          check: 'Verify: Buzzer sounds cleanly during test tone / ALERT state and stays silent in IDLE/PURGING.',
+          warn: 'Keep buzzer on GPIO 18 (avoid GPIO 2 boot-strapping pin).'
+        },
+        7: {
+          title: 'Stage 7: L298N + 5V 4010 Fan + 2S IMR18650 Pack',
+          wires: [
+            '• TN1 → 23a (GPIO 14) | TN2 → 20a (GPIO 25, always LOW)',
+            '• L298N GND → L-(28) | Batt+ → 12V, Batt- → GND',
+            '• Fan 2-pin female plug → M-M jumpers → OUT1 / OUT2'
+          ],
+          check: 'Verify: USB connected FIRST, 18650 cells inserted SECOND; fan stays off in IDLE and spins on ALERT.',
+          warn: 'Never plug fan into TN3/TN4, never exceed 7.4V (2S), and remove cells when idle.'
+        },
+        8: {
+          title: 'Stage 8: Optional 0.96" OLED Display (0x3C)',
+          wires: [
+            '• VDD → 6g (3.3V) | GND → R-(5)',
+            '• SCK → 2g (shared SCL) | SDA → 4g (shared SDA)'
+          ],
+          check: 'Verify: I2C scan detects 0x3C and OLED renders state, gas_raw, temp, humidity, and time.',
+          warn: 'Only enable once Stages 1–7 are verified stable.'
+        }
+      };
+
+      function initScene() {
+        const container = document.getElementById('canvas-container');
+        const labelLayer = document.getElementById('label-layer');
+
+        const scene = new THREE.Scene();
+        scene.background = new THREE.Color(0x0b101b);
+        scene.fog = new THREE.Fog(0x0b101b, 105, 230);
+
+        const camera = new THREE.PerspectiveCamera(42, window.innerWidth / window.innerHeight, 0.1, 360);
+        const renderer = new THREE.WebGLRenderer({ antialias: true });
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+        renderer.shadowMap.enabled = true;
+        renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+        renderer.toneMapping = THREE.ACESFilmicToneMapping;
+        renderer.toneMappingExposure = 1.08;
+        renderer.outputEncoding = THREE.sRGBEncoding;
+        container.appendChild(renderer.domElement);
+
+        scene.add(new THREE.HemisphereLight(0xdbeafe, 0x1e293b, 0.92));
+        const dirLight = new THREE.DirectionalLight(0xffffff, 1.35);
+        dirLight.position.set(22, 48, 28);
+        dirLight.castShadow = true;
+        dirLight.shadow.mapSize.width = 2048;
+        dirLight.shadow.mapSize.height = 2048;
+        dirLight.shadow.camera.near = 5;
+        dirLight.shadow.camera.far = 150;
+        const d = 58;
+        dirLight.shadow.camera.left = -d; dirLight.shadow.camera.right = d;
+        dirLight.shadow.camera.top = d; dirLight.shadow.camera.bottom = -d;
+        dirLight.shadow.bias = -0.0005;
+        scene.add(dirLight);
+
+        const rimLight = new THREE.DirectionalLight(0x38bdf8, 0.45);
+        rimLight.position.set(-40, 22, -26);
+        scene.add(rimLight);
+
+        const floor = new THREE.Mesh(
+          new THREE.PlaneGeometry(280, 280),
+          new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.9, metalness: 0.05 })
+        );
+        floor.rotation.x = -Math.PI / 2;
+        floor.position.y = -3.25;
+        floor.receiveShadow = true;
+        scene.add(floor);
+
+        const gridHelper = new THREE.GridHelper(180, 90, 0x1e293b, 0x131c2e);
+        gridHelper.position.y = -3.22;
+        scene.add(gridHelper);
+
+        const camState = {
+          target: new THREE.Vector3(-4.0, 1.4, 2.0),
+          goalTarget: new THREE.Vector3(-4.0, 1.4, 2.0),
+          theta: 0.06, goalTheta: 0.06,
+          phi: 0.78, goalPhi: 0.78,
+          radius: 72, goalRadius: 72
+        };
+
+        let pointerMode = null, lastX = 0, lastY = 0, pinchStartDist = 0;
+        const domEl = renderer.domElement;
+        domEl.addEventListener('contextmenu', (e) => e.preventDefault());
+        domEl.addEventListener('mousedown', (e) => {
+          lastX = e.clientX; lastY = e.clientY;
+          pointerMode = (e.button === 2 || e.shiftKey) ? 'pan' : (e.button === 0 ? 'orbit' : null);
+        });
+        window.addEventListener('mousemove', (e) => {
+          if (!pointerMode) return;
+          const dx = e.clientX - lastX, dy = e.clientY - lastY;
+          lastX = e.clientX; lastY = e.clientY;
+          if (pointerMode === 'orbit') {
+            camState.goalTheta -= dx * 0.0065;
+            camState.goalPhi = THREE.MathUtils.clamp(camState.goalPhi - dy * 0.0065, 0.04, Math.PI / 2 - 0.03);
+          } else if (pointerMode === 'pan') {
+            const s = camState.radius * 0.0014;
+            const fwd = new THREE.Vector3(); camera.getWorldDirection(fwd);
+            const right = new THREE.Vector3().crossVectors(fwd, camera.up).normalize();
+            const up = new THREE.Vector3().crossVectors(right, fwd).normalize();
+            camState.goalTarget.addScaledVector(right, -dx * s);
+            camState.goalTarget.addScaledVector(up, dy * s);
+          }
+        });
+        window.addEventListener('mouseup', () => { pointerMode = null; });
+        domEl.addEventListener('wheel', (e) => {
+          e.preventDefault();
+          camState.goalRadius = THREE.MathUtils.clamp(camState.goalRadius * (e.deltaY > 0 ? 1.09 : 0.91), 9, 145);
+        }, { passive: false });
+        domEl.addEventListener('touchstart', (e) => {
+          if (e.touches.length === 1) { pointerMode = 'orbit'; lastX = e.touches[0].clientX; lastY = e.touches[0].clientY; }
+          else if (e.touches.length === 2) {
+            pointerMode = 'pinch';
+            pinchStartDist = Math.hypot(e.touches[0].clientX - e.touches[1].clientX, e.touches[0].clientY - e.touches[1].clientY);
+          }
+        }, { passive: true });
+        domEl.addEventListener('touchmove', (e) => {
+          if (pointerMode === 'orbit' && e.touches.length === 1) {
+            const dx = e.touches[0].clientX - lastX, dy = e.touches[0].clientY - lastY;
+            lastX = e.touches[0].clientX; lastY = e.touches[0].clientY;
+            camState.goalTheta -= dx * 0.007;
+            camState.goalPhi = THREE.MathUtils.clamp(camState.goalPhi - dy * 0.007, 0.04, Math.PI / 2 - 0.03);
+          } else if (pointerMode === 'pinch' && e.touches.length === 2) {
+            const dist = Math.hypot(e.touches[0].clientX - e.touches[1].clientX, e.touches[0].clientY - e.touches[1].clientY);
+            if (pinchStartDist > 0) camState.goalRadius = THREE.MathUtils.clamp(camState.goalRadius * (pinchStartDist / dist), 9, 145);
+            pinchStartDist = dist;
+          }
+        }, { passive: true });
+        domEl.addEventListener('touchend', () => { pointerMode = null; });
+
+        function updateCamera() {
+          const dmp = 0.14;
+          camState.theta += (camState.goalTheta - camState.theta) * dmp;
+          camState.phi += (camState.goalPhi - camState.phi) * dmp;
+          camState.radius += (camState.goalRadius - camState.radius) * dmp;
+          camState.target.lerp(camState.goalTarget, dmp);
+          const sPhi = Math.sin(camState.phi);
+          camera.position.set(
+            camState.target.x + camState.radius * sPhi * Math.sin(camState.theta),
+            camState.target.y + camState.radius * Math.cos(camState.phi),
+            camState.target.z + camState.radius * sPhi * Math.cos(camState.theta)
+          );
+          camera.lookAt(camState.target);
+        }
+
+        const COL_X = {
+          'L+': -8.7, 'L-': -7.7,
+          a: -5.5, b: -4.5, c: -3.5, d: -2.5, e: -1.5,
+          f:  1.5, g:  2.5, h:  3.5, i:  4.5, j:  5.5,
+          'R+': 7.7, 'R-': 8.7
+        };
+        const rowZ = (r) => r - 15.5;
+        const holePos = (col, row, y) => new THREE.Vector3(COL_X[col], y || 0, rowZ(row));
+        const RAIL_ROWS = [
+          2, 3, 4, 5, 6, 8, 9, 10, 11, 12,
+          14, 15, 16, 17, 18, 20, 21, 22, 23, 24,
+          26, 27, 28, 29, 30
+        ];
+
+        const stageGroups = { 1: [], 2: [], 3: [], 4: [], 5: [], 6: [], 7: [], 8: [] };
+        const trackedLabels = [];
+        let currentStage = 1;
+        let showPins = true;
+        let showComps = true;
+        let fanSpinning = true;
+
+        function regObj(stageNum, obj) {
+          stageGroups[stageNum].push(obj);
+          return obj;
+        }
+
+        function add2DLabel(stageNum, text, position, type, variant) {
+          const div = document.createElement('div');
+          div.className = type === 'comp' ? 'comp-label' : ('pin-label ' + (variant || ''));
+          div.textContent = text;
+          labelLayer.appendChild(div);
+          const entry = { el: div, pos: position.clone(), type: type, stageNum: stageNum };
+          trackedLabels.push(entry);
